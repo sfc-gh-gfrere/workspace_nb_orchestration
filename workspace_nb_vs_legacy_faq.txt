@@ -1,0 +1,280 @@
+================================================================================
+        LEGACY NOTEBOOKS vs. WORKSPACE NOTEBOOKS -- FREQUENTLY ASKED QUESTIONS
+================================================================================
+
+
+Q1: Is explicitly setting database and schema mandatory in Workspaces?
+----------------------------------------------------------------------
+
+Yes. In Legacy Notebooks, the database and schema context was automatically
+inherited from the notebook's storage location. In Workspaces, the execution
+context (role, warehouse, database, schema) is configured independently via
+the connection settings panel -- it is decoupled from where your files live.
+Your files reside in workspace storage, but the execution context must be set
+separately. This is why you need to explicitly establish context or use fully
+qualified names.
+
+Recommended approaches (use both together):
+
+  1. Set context at the top of your notebook (required for scheduled runs):
+     Add a SQL cell at the beginning of every notebook:
+
+       USE DATABASE my_db;
+       USE SCHEMA my_schema;
+
+     This is essential for scheduled notebooks (via Notebook Project Objects),
+     which run headless with no interactive session context. Without this, a
+     scheduled run will fail because it has no database or schema to target.
+
+  2. Use fully qualified names throughout (best practice):
+     Reference all objects as database_name.schema_name.object_name in both
+     SQL and Snowpark code. This is the most robust approach -- it eliminates
+     ambiguity and prevents breakage if the top-level context is ever changed
+     or omitted.
+
+     SQL example:
+       INSERT INTO my_db.my_schema.my_table
+       SELECT * FROM my_db.my_schema.source_table;
+
+     Python example:
+       session.table("my_db.my_schema.my_table")
+
+In practice, do both: set context up front so scheduled runs work, and use
+fully qualified names so individual operations are resilient.
+
+
+Q2: Writing to multiple tables across different databases/schemas
+-----------------------------------------------------------------
+
+Use fully qualified table names rather than switching context repeatedly.
+This is the recommended and most reliable approach.
+
+  SQL example:
+    INSERT INTO db1.schema1.table_a SELECT ...;
+    INSERT INTO db2.schema2.table_b SELECT ...;
+
+  Snowpark example:
+    df.write.save_as_table("db1.schema1.table_a", mode="append")
+    df.write.save_as_table("db2.schema2.table_b", mode="append")
+
+Repeatedly using USE DATABASE / USE SCHEMA is fragile -- if a cell fails
+mid-notebook, the context may be left in an unexpected state. Fully qualified
+names eliminate this risk entirely.
+
+
+Q3: Scheduled runs in Shared Workspaces
+----------------------------------------
+
+Scheduling is NOT currently supported in Shared Workspaces. The docs
+explicitly state: "Scheduling notebooks is not currently supported in shared
+workspaces."
+
+  Source: https://docs.snowflake.com/en/user-guide/ui-snowsight/notebooks-in-workspaces/notebooks-in-workspaces-workflow-scenarios
+
+Alternatives:
+
+  Scenario A -- Private Workspace:
+    Develop in a private workspace. Create Notebook Project Objects (NPOs)
+    and schedule tasks directly from the Snowsight UI.
+
+  Scenario B -- CI/CD (Git-integrated):
+    Use a Git-integrated workspace. Deploy notebook files to a Snowflake
+    stage via GitHub Actions (or another CI/CD tool), create an NPO from
+    that stage, and schedule via CREATE TASK + EXECUTE NOTEBOOK PROJECT.
+
+  Scenario C -- External Orchestrator:
+    Use Airflow, Prefect, Dagster, or any tool that can call
+    EXECUTE NOTEBOOK PROJECT programmatically.
+
+Example -- Scheduling via Task:
+
+    CREATE OR REPLACE TASK my_db.my_schema.my_notebook_task
+      WAREHOUSE = 'MY_WH'
+      SCHEDULE = 'USING CRON 0 9 * * * America/Los_Angeles'
+    AS
+      EXECUTE NOTEBOOK PROJECT my_db.my_schema.my_npo
+        MAIN_FILE = 'notebook.ipynb'
+        COMPUTE_POOL = 'MY_COMPUTE_POOL'
+        RUNTIME = 'V2.2-CPU-PY3.12'
+        QUERY_WAREHOUSE = 'MY_WH';
+
+    ALTER TASK my_db.my_schema.my_notebook_task RESUME;
+
+Note: Existing scheduled tasks on legacy notebooks will continue to run. To
+migrate, update tasks to reference the new NPO.
+
+
+Q4: Compute resource isolation and long-running jobs
+-----------------------------------------------------
+
+How compute works in Workspaces:
+
+  A workspace notebook service is a standard SPCS service -- it blocks
+  (reserves) an entire compute pool node, just like any other SPCS service.
+  The key improvement over legacy is how notebooks are packed onto nodes.
+
+  Legacy vs. Workspace model:
+
+    Legacy:    1 notebook = 1 service = 1 node
+               If a user ran 5 notebooks, they consumed 5 nodes. This was
+               extremely wasteful, especially for lightweight exploration.
+
+    Workspace: 1 user = 1 service = 1 node, with multiple notebooks sharing it
+               A user running 5 notebooks now consumes just 1 node. All
+               notebook kernels for that user are bin-packed onto the same
+               service (and thus the same node).
+
+  This means a team of N users needs at most N nodes, not N x M nodes
+  (where M is notebooks per user). For most teams this is a significant
+  reduction in compute pool sizing requirements.
+
+  Why users cannot share a service:
+
+    Each service is scoped to a single user by design. Services live in the
+    user's Personal Database, run under that user's identity, and inherit
+    their role and privileges. Sharing a service across users would break
+    Snowflake's RBAC model -- User A's session credentials and role would
+    be accessible to User B's kernel, query attribution would be ambiguous,
+    and audit trails would be compromised. The 1-service-per-user boundary
+    preserves security, governance, and auditability.
+
+  Other key behaviors:
+
+    - The kernel remains active even if you close the browser, supporting
+      long-running jobs (up to 7 days before potential SPCS maintenance).
+    - Users can create multiple services within a workspace and assign
+      specific notebooks to dedicated services when resource isolation is
+      needed (e.g., heavy ML training).
+
+(a) Risk of resource contention:
+
+  Yes, within a shared service. If multiple notebooks are connected to
+  the same service (same node), they compete for CPU and memory on that
+  node. At the pool level, contention occurs only when the pool has
+  insufficient nodes for all active services.
+
+  With a shared compute pool of ~6 vCPUs and 58GB memory, running
+  concurrent memory-intensive workloads will likely cause contention.
+
+(b) Best practices for resource-intensive jobs:
+
+  Primary recommendation -- offload heavy work with @remote / ML Jobs:
+
+    Don't run resource-intensive training on the notebook node. Instead,
+    use the @remote decorator to dispatch heavy cells (e.g., model training)
+    to a separate, dedicated training compute pool. The notebook node stays
+    lightweight -- it orchestrates the work but doesn't compete for the
+    resources needed to do it.
+
+    Example:
+
+      from snowflake.ml.jobs import remote
+
+      @remote(
+          compute_pool="ML_TRAINING_GPU_POOL",
+          stage="@my_stage",
+      )
+      def train_model(data_path, hyperparams):
+          # Heavy training logic runs on the training pool, not the notebook node
+          ...
+
+      train_model(data_path, hyperparams)  # dispatched from a notebook cell
+
+    Why this is the right pattern:
+      - The notebook node stays free for exploration and orchestration
+      - Training gets dedicated, right-sized resources (e.g., GPU_NV_L)
+      - No contention with other notebooks or users on the notebook pool
+      - Cost isolation -- training compute is tracked separately
+      - Fault tolerance -- if the training node fails, the notebook is fine
+
+  Supplementary guidance for the notebook pool itself:
+
+    1. Set idle timeout appropriately (default is 24 hours, configurable)
+       to avoid premature suspension or unnecessary cost.
+
+    2. Use a dedicated compute pool for scheduled runs to prevent scheduled
+       tasks from failing due to capacity issues. The docs recommend: "Use a
+       dedicated compute pool to ensure no other SPCS services take up full
+       capacity."
+
+    3. If a notebook itself needs dedicated resources (not offloaded via
+       @remote), create a separate notebook service and avoid attaching
+       other notebooks to it.
+
+
+Q5: Cross-workspace notebook referencing
+------------------------------------------
+
+No, cross-workspace referencing is not supported. Workspaces are
+intentionally isolated -- separate file systems, services, and security
+boundaries. This is a deliberate design choice to preserve RBAC,
+auditability, and ownership clarity. Allowing one workspace to reference
+notebooks in another would create dependency chains across security and
+ownership boundaries, potentially violating isolation guarantees. The %run
+magic operates only within the same workspace's file system.
+
+The preferred approach is source control, not runtime cross-referencing:
+
+  Git-integrated Workspaces (recommended):
+    Store shared notebooks and reusable code in a Git repo and sync to
+    multiple workspaces. This ensures consistency via version control,
+    avoids duplication, and is the intended pattern for code reuse across
+    workspaces.
+
+  Refactor into Python modules:
+    Extract reusable logic into .py files in a Git repo. Sync to each
+    workspace and import from notebooks. More maintainable than duplicating
+    notebooks.
+
+  Stage-based sharing:
+    Upload shared notebooks to a Snowflake stage and download into each
+    workspace as needed.
+
+Not recommended: Duplicating notebooks across workspaces. This creates
+maintenance burden and risks version drift.
+
+
+================================================================================
+                          KEY DIFFERENCES SUMMARY
+================================================================================
+
+  Area                  Legacy Notebooks              Workspace Notebooks
+  --------------------  ----------------------------  ----------------------------
+  Compute               Warehouse Runtime or          Container Runtime only
+                        Container Runtime             (CPU/GPU). SQL/Snowpark
+                                                      still pushed to warehouse.
+
+  DB/Schema context     Inherited from notebook       Must be set explicitly
+                        location
+
+  File system / IDE     Partially supported           Full IDE: file explorer,
+                                                      subfolders, split panes,
+                                                      terminal
+
+  Package management    Anaconda channel              pip, conda, or stage.
+                                                      Anaconda channel no longer
+                                                      supported.
+
+  Streamlit             Supported                     Not supported. Use
+                                                      matplotlib, seaborn,
+                                                      plotly, altair.
+
+  Jupyter compatibility Some magics supported         Full support (%run, %time,
+                                                      %autoreload, etc.)
+
+  Scheduling            Supported (Preview)           Supported via NPOs
+                                                      (Private & Git-integrated
+                                                      workspaces). Not yet in
+                                                      Shared Workspaces.
+
+  Collaboration         Role-based access on          Shared Workspaces with
+                        notebook object               version history;
+                                                      Git-integrated workspaces
+                                                      with push/pull/diff/branch.
+
+  Python versions       3.9, 3.10 (Preview)           3.10 - 3.12
+
+================================================================================
+Authored: garrett.frere@snowflake.com, Cortex Code April 16, 2026
+Based on Snowflake documentation (GA -- all AWS and Azure commercial regions)
+================================================================================
